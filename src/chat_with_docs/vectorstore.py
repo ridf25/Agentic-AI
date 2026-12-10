@@ -3,7 +3,6 @@ import faiss
 import numpy as np
 import pickle
 from typing import List, Any
-from sentence_transformers import SentenceTransformer
 from src.chat_with_docs.embeddings import EmbeddingPipeline
 
 class FaissVectorStore:
@@ -13,20 +12,36 @@ class FaissVectorStore:
         self.index = None
         self.metadata = []
         self.embedding_model = embedding_model
-        self.model = SentenceTransformer(embedding_model)
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
-        print(f"[INFO] Loaded embedding model: {embedding_model}")
+        # One EmbeddingPipeline (and so one SentenceTransformer load) per store,
+        # shared by indexing and querying so both use the same model.
+        self.emb_pipe = EmbeddingPipeline(model_name=embedding_model, chunk_size=chunk_size, chunk_overlap=chunk_overlap)
+        self.model = self.emb_pipe.model
 
     def build_from_documents(self, documents: List[Any]):
         print(f"[INFO] Building vector store from {len(documents)} raw documents...")
-        emb_pipe = EmbeddingPipeline(model_name=self.embedding_model, chunk_size=self.chunk_size, chunk_overlap=self.chunk_overlap)
-        chunks = emb_pipe.chunk_documents(documents)
-        embeddings = emb_pipe.embed_chunks(chunks)
-        metadatas = [{"text": chunk.page_content} for chunk in chunks]
+        # A build starts from scratch, so rebuilding never duplicates vectors.
+        self.index = None
+        self.metadata = []
+        chunks = self.emb_pipe.chunk_documents(documents)
+        embeddings = self.emb_pipe.embed_chunks(chunks)
+        metadatas = [self._chunk_metadata(chunk) for chunk in chunks]
         self.add_embeddings(np.array(embeddings).astype('float32'), metadatas)
         self.save()
         print(f"[INFO] Vector store built and saved to {self.persist_dir}")
+
+    @staticmethod
+    def _chunk_metadata(chunk: Any) -> dict:
+        """Keep the chunk text plus where it came from, for citations."""
+        source_path = chunk.metadata.get("source", "")
+        page_index = chunk.metadata.get("page")  # PyPDFLoader pages are 0-based
+        return {
+            "text": chunk.page_content,
+            "source": os.path.basename(source_path) if source_path else "unknown",
+            "source_path": source_path,
+            "page": page_index + 1 if isinstance(page_index, int) else None,  # 1-based, as shown in PDF viewers
+        }
 
     def add_embeddings(self, embeddings: np.ndarray, metadatas: List[Any] = None):
         dim = embeddings.shape[1]
@@ -58,8 +73,11 @@ class FaissVectorStore:
         D, I = self.index.search(query_embedding, top_k)
         results = []
         for idx, dist in zip(I[0], D[0]):
-            meta = self.metadata[idx] if idx < len(self.metadata) else None
-            results.append({"index": idx, "distance": dist, "metadata": meta})
+            # FAISS pads with -1 when top_k exceeds the number of vectors;
+            # self.metadata[-1] would silently return the last chunk.
+            if idx < 0 or idx >= len(self.metadata):
+                continue
+            results.append({"index": int(idx), "distance": float(dist), "metadata": self.metadata[idx]})
         return results
 
     #To search for the query in vextorstore
